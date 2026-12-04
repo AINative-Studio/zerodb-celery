@@ -1,7 +1,10 @@
 """ZeroDB Celery Broker — uses ZeroDB event stream as a message queue.
 
-Publishes tasks via POST /api/v1/zerodb/events and consumes them
-via GET /api/v1/zerodb/events?topic={queue}.
+Publishes tasks via POST /api/v1/projects/{project_id}/database/events and
+consumes them via GET /api/v1/projects/{project_id}/database/events?topic={queue}.
+
+core#11353: the flat /api/v1/zerodb/events route used before this fix does
+not exist and 404s against the live API — the real routes are project-scoped.
 """
 
 import json
@@ -58,7 +61,7 @@ class Channel(virtual.Channel):
         payload = message if isinstance(message, str) else json.dumps(message)
         try:
             resp = requests.post(
-                f"{self._base_url}/api/v1/zerodb/events",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/events",
                 headers=self._headers(),
                 json={
                     "topic": topic,
@@ -75,7 +78,7 @@ class Channel(virtual.Channel):
         topic = f"{self._topic_prefix}{queue}"
         try:
             resp = requests.get(
-                f"{self._base_url}/api/v1/zerodb/events",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/events",
                 headers=self._headers(),
                 params={
                     "topic": topic,
@@ -109,7 +112,7 @@ class Channel(virtual.Channel):
         topic = f"{self._topic_prefix}{queue}"
         try:
             resp = requests.delete(
-                f"{self._base_url}/api/v1/zerodb/events",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/events",
                 headers=self._headers(),
                 params={"topic": topic},
                 timeout=15,
@@ -125,7 +128,7 @@ class Channel(virtual.Channel):
         topic = f"{self._topic_prefix}{queue}"
         try:
             resp = requests.get(
-                f"{self._base_url}/api/v1/zerodb/events",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/events",
                 headers=self._headers(),
                 params={"topic": topic, "count_only": "true"},
                 timeout=10,

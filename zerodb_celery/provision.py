@@ -77,6 +77,17 @@ def auto_provision(base_url: str = ZERODB_API) -> tuple:
         return api_key, project_id
 
     # 3. Auto-provision
+    #
+    # NOTE (core#11353): unlike the table/event routes fixed elsewhere in this
+    # package, this is not a missing-project-scope bug — there is no project
+    # yet at this point, so there is no project_id to interpolate. This
+    # endpoint name itself does not exist on the live API at all; the closest
+    # real equivalent is `POST /api/v1/public/instant-db`, which has a
+    # different request/response shape (requires `agree_terms`, etc.) and was
+    # explicitly left unmapped by the issue ("I did not map their
+    # project-scoped equivalents" for files/events — the same applies here).
+    # Re-pointing this call is tracked separately and out of scope for the
+    # URL-scoping fix in this change.
     print("[zerodb-celery] Auto-provisioning free ZeroDB project...", file=sys.stderr)
     try:
         resp = requests.post(
@@ -109,10 +120,13 @@ def ensure_results_table(api_key: str, project_id: str, base_url: str = ZERODB_A
     """Create the celery_results table if it does not exist.
 
     This is idempotent — calling it multiple times is safe.
+
+    core#11353: the real table-creation route is project-scoped — the flat
+    /api/v1/zerodb/tables route used before this fix does not exist and 404s.
     """
     try:
         resp = requests.post(
-            f"{base_url}/api/v1/zerodb/tables",
+            f"{base_url}/api/v1/projects/{project_id}/database/tables",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "X-Project-ID": project_id,

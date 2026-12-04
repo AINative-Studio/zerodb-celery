@@ -1,8 +1,10 @@
 """ZeroDB Celery Result Backend — stores task results in a ZeroDB table.
 
-Uses the ZeroDB tables API:
-  - POST /api/v1/zerodb/tables/{table}/rows   (store result)
-  - GET  /api/v1/zerodb/tables/{table}/rows/{id}  (get result)
+Uses the project-scoped ZeroDB tables API (core#11353 — the flat
+/api/v1/zerodb/tables/... routes used before this fix do not exist and
+404 against the live API):
+  - POST /api/v1/projects/{project_id}/database/tables/{table}/rows        (store result)
+  - GET  /api/v1/projects/{project_id}/database/tables/{table}/rows/{id}   (get result)
 """
 
 import json
@@ -84,7 +86,7 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
         self._ensure_table()
         try:
             resp = requests.get(
-                f"{self._base_url}/api/v1/zerodb/tables/{self._table}/rows/{key}",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows/{key}",
                 headers=self._headers(),
                 timeout=15,
             )
@@ -109,7 +111,7 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
 
         try:
             resp = requests.post(
-                f"{self._base_url}/api/v1/zerodb/tables/{self._table}/rows",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows",
                 headers=self._headers(),
                 json={
                     "id": key,
@@ -133,7 +135,7 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
         """Delete a task result."""
         try:
             requests.delete(
-                f"{self._base_url}/api/v1/zerodb/tables/{self._table}/rows/{key}",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows/{key}",
                 headers=self._headers(),
                 timeout=15,
             )

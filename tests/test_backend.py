@@ -159,6 +159,20 @@ class TestProvision:
         assert call_json["name"] == CELERY_RESULTS_TABLE
 
     @patch("zerodb_celery.provision.requests.post")
+    def test_ensure_results_table_uses_project_scoped_url(self, mock_post):
+        """core#11353: table creation must target the project-scoped route,
+        not the flat /api/v1/zerodb/tables route that does not exist."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 201
+        mock_resp.raise_for_status = MagicMock()
+        mock_post.return_value = mock_resp
+
+        ensure_results_table(FAKE_KEY, FAKE_PROJECT, FAKE_URL)
+        called_url = mock_post.call_args.args[0]
+        assert called_url == f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/tables"
+        assert "/api/v1/zerodb/tables" not in called_url
+
+    @patch("zerodb_celery.provision.requests.post")
     def test_ensure_results_table_already_exists(self, mock_post):
         mock_resp = MagicMock()
         mock_resp.status_code = 409
@@ -210,6 +224,24 @@ class TestBackend:
         assert result is not None
 
     @patch("zerodb_celery.backend.requests.get")
+    def test_get_uses_project_scoped_url(self, mock_get, backend):
+        """core#11353: the real API is project-scoped — flat
+        /api/v1/zerodb/tables/... does not exist and 404s."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"result": "x"}
+        mock_resp.raise_for_status = MagicMock()
+        mock_get.return_value = mock_resp
+
+        backend.get("task-123")
+        called_url = mock_get.call_args.args[0]
+        assert called_url == (
+            f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database"
+            f"/tables/celery_results/rows/task-123"
+        )
+        assert "/api/v1/zerodb/tables" not in called_url
+
+    @patch("zerodb_celery.backend.requests.get")
     def test_get_missing_result(self, mock_get, backend):
         mock_resp = MagicMock()
         mock_resp.status_code = 404
@@ -238,6 +270,21 @@ class TestBackend:
         assert call_json["data"]["task_id"] == "task-123"
 
     @patch("zerodb_celery.backend.requests.post")
+    def test_set_uses_project_scoped_url(self, mock_post, backend):
+        """core#11353: POST must target the project-scoped rows route."""
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_post.return_value = mock_resp
+
+        backend.set("task-123", b"{}")
+        called_url = mock_post.call_args.args[0]
+        assert called_url == (
+            f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database"
+            f"/tables/celery_results/rows"
+        )
+        assert "/api/v1/zerodb/tables" not in called_url
+
+    @patch("zerodb_celery.backend.requests.post")
     def test_set_result_failure(self, mock_post, backend):
         import requests as req
         mock_post.side_effect = req.ConnectionError("offline")
@@ -262,6 +309,18 @@ class TestBackend:
         # Should not raise
         backend.delete("task-123")
         mock_delete.assert_called_once()
+
+    @patch("zerodb_celery.backend.requests.delete")
+    def test_delete_uses_project_scoped_url(self, mock_delete, backend):
+        """core#11353: DELETE must target the project-scoped row route."""
+        mock_delete.return_value = MagicMock()
+        backend.delete("task-123")
+        called_url = mock_delete.call_args.args[0]
+        assert called_url == (
+            f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database"
+            f"/tables/celery_results/rows/task-123"
+        )
+        assert "/api/v1/zerodb/tables" not in called_url
 
     def test_configure(self):
         app = MagicMock()
@@ -360,6 +419,15 @@ class TestChannelMethods:
         call_json = mock_post.call_args.kwargs["json"]
         assert call_json["topic"] == "celery:default"
         assert "task_data" in call_json["data"]
+
+    @patch("zerodb_celery.broker.requests.post")
+    def test_put_uses_project_scoped_url(self, mock_post, channel):
+        """core#11353: events must be published to the project-scoped route."""
+        mock_post.return_value = MagicMock(raise_for_status=MagicMock())
+        channel._put("default", {"body": "x"})
+        called_url = mock_post.call_args.args[0]
+        assert called_url == f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/events"
+        assert "/api/v1/zerodb/events" not in called_url
 
     @patch("zerodb_celery.broker.requests.post")
     def test_put_string_message(self, mock_post, channel):
