@@ -1,8 +1,8 @@
 """ZeroDB Celery Result Backend — stores task results in a ZeroDB table.
 
-Uses the ZeroDB tables API:
-  - POST /api/v1/zerodb/tables/{table}/rows   (store result)
-  - GET  /api/v1/zerodb/tables/{table}/rows/{id}  (get result)
+Uses the ZeroDB tables API (project-scoped — Refs #11353):
+  - POST /api/v1/projects/{project_id}/database/tables/{table}/rows        (store result)
+  - GET  /api/v1/projects/{project_id}/database/tables/{table}/rows/{id}   (get result)
 """
 
 import json
@@ -84,7 +84,7 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
         self._ensure_table()
         try:
             resp = requests.get(
-                f"{self._base_url}/api/v1/zerodb/tables/{self._table}/rows/{key}",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows/{key}",
                 headers=self._headers(),
                 timeout=15,
             )
@@ -92,8 +92,11 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
                 return None
             resp.raise_for_status()
             row = resp.json()
-            # Return the raw stored value (JSON string)
-            result_data = row.get("result") or row.get("data", {}).get("result")
+            # The real row schema nests stored fields under `row_data`
+            # (Refs #11353) -- fall back to a flat shape for forward/backward
+            # compatibility with any mocked or legacy response in tests.
+            row_data = row.get("row_data", row)
+            result_data = row_data.get("result") or row.get("result")
             if isinstance(result_data, str):
                 return result_data.encode("utf-8")
             return result_data
@@ -109,11 +112,10 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
 
         try:
             resp = requests.post(
-                f"{self._base_url}/api/v1/zerodb/tables/{self._table}/rows",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows",
                 headers=self._headers(),
                 json={
-                    "id": key,
-                    "data": {
+                    "row_data": {
                         "task_id": key,
                         "result": value,
                         "date_done": datetime.now(timezone.utc).isoformat(),
@@ -133,7 +135,7 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
         """Delete a task result."""
         try:
             requests.delete(
-                f"{self._base_url}/api/v1/zerodb/tables/{self._table}/rows/{key}",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows/{key}",
                 headers=self._headers(),
                 timeout=15,
             )

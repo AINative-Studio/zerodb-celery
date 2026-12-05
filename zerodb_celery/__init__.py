@@ -12,5 +12,5 @@ Replace Redis or RabbitMQ with ZeroDB in one line:
 from zerodb_celery.backend import ZeroDBBackend
 from zerodb_celery.broker import ZeroDBBroker
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["ZeroDBBackend", "ZeroDBBroker"]
