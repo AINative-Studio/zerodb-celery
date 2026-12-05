@@ -69,7 +69,13 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
     def _ensure_table(self):
         """Lazily ensure the results table exists (once per process)."""
         if not self._provisioned:
-            ensure_results_table(self._api_key, self._project_id, self._base_url)
+            # Pass self._table through -- a custom zerodb_results_table
+            # config was previously silently ignored here, so the table
+            # actually created never matched the custom name used for
+            # every read/write, and they all 404'd. Refs #11353.
+            ensure_results_table(
+                self._api_key, self._project_id, self._base_url, self._table
+            )
             self._provisioned = True
 
     def _headers(self):
@@ -80,21 +86,33 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
         }
 
     def get(self, key):
-        """Retrieve a task result by key (task_id)."""
+        """Retrieve a task result by key (task_id).
+
+        The row's path-addressable `row_id` (server-assigned on insert) is
+        NOT the Celery task_id we stored -- GET .../rows/{row_id} with a
+        task_id in that slot either 422s (non-UUID task_id) or 404s (a
+        syntactically valid UUID that just isn't any row's row_id).
+        Confirmed live against staging, Refs #11353. The task_id must be
+        looked up via a query filter on the row_data.task_id field
+        instead.
+        """
         self._ensure_table()
         try:
-            resp = requests.get(
-                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows/{key}",
+            resp = requests.post(
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/query",
                 headers=self._headers(),
+                json={"filter": {"task_id": {"$eq": key}}, "limit": 1},
                 timeout=15,
             )
-            if resp.status_code == 404:
-                return None
             resp.raise_for_status()
-            row = resp.json()
+            result = resp.json()
+            rows = result.get("rows", result.get("data", []))
+            if not rows:
+                return None
             # The real row schema nests stored fields under `row_data`
             # (Refs #11353) -- fall back to a flat shape for forward/backward
             # compatibility with any mocked or legacy response in tests.
+            row = rows[0]
             row_data = row.get("row_data", row)
             result_data = row_data.get("result") or row.get("result")
             if isinstance(result_data, str):
@@ -132,11 +150,17 @@ class ZeroDBBackend(BaseKeyValueStoreBackend):
         return [self.get(key) for key in keys]
 
     def delete(self, key):
-        """Delete a task result."""
+        """Delete a task result.
+
+        Deletes by filtering on row_data.task_id, for the same reason
+        get() queries rather than paths by row_id -- Refs #11353.
+        """
         try:
-            requests.delete(
-                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows/{key}",
+            requests.request(
+                "DELETE",
+                f"{self._base_url}/api/v1/projects/{self._project_id}/database/tables/{self._table}/rows/bulk",
                 headers=self._headers(),
+                json={"filter": {"task_id": {"$eq": key}}},
                 timeout=15,
             )
         except requests.RequestException:

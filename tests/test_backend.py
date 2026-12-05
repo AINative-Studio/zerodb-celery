@@ -14,6 +14,7 @@ from zerodb_celery.provision import (
     auto_provision,
     ensure_results_table,
     CELERY_RESULTS_TABLE,
+    CELERY_RESULTS_COLUMNS,
 )
 from zerodb_celery.backend import ZeroDBBackend, BackendError
 from zerodb_celery.broker import Channel, Transport, ZeroDBBroker, ChannelError
@@ -156,7 +157,10 @@ class TestProvision:
         ensure_results_table(FAKE_KEY, FAKE_PROJECT, FAKE_URL)
         mock_post.assert_called_once()
         call_json = mock_post.call_args.kwargs["json"]
-        assert call_json["name"] == CELERY_RESULTS_TABLE
+        # Refs #11353: the real ZeroDBTableCreate schema requires
+        # `table_name`, not `name` (confirmed via a live staging call).
+        assert call_json["table_name"] == CELERY_RESULTS_TABLE
+        assert call_json["schema_definition"] == CELERY_RESULTS_COLUMNS
 
     @patch("zerodb_celery.provision.requests.post")
     def test_ensure_results_table_uses_project_scoped_url(self, mock_post):
@@ -171,6 +175,22 @@ class TestProvision:
         url = mock_post.call_args.args[0]
         assert url == f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/tables"
         assert "/api/v1/zerodb/" not in url
+
+    @patch("zerodb_celery.provision.requests.post")
+    def test_ensure_results_table_honors_custom_table_name(self, mock_post):
+        """Refs #11353: a custom zerodb_results_table config was
+        previously silently ignored by ensure_results_table (it always
+        created CELERY_RESULTS_TABLE regardless), so the custom table used
+        for every read/write never actually existed. table_name must now
+        flow through to the actual created table."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 201
+        mock_resp.raise_for_status = MagicMock()
+        mock_post.return_value = mock_resp
+
+        ensure_results_table(FAKE_KEY, FAKE_PROJECT, FAKE_URL, table_name="my_custom_results")
+        call_json = mock_post.call_args.kwargs["json"]
+        assert call_json["table_name"] == "my_custom_results"
 
     @patch("zerodb_celery.provision.requests.post")
     def test_ensure_results_table_already_exists(self, mock_post):
@@ -209,54 +229,83 @@ class TestBackend:
                 be._provisioned = True  # Skip table creation
                 return be
 
-    @patch("zerodb_celery.backend.requests.get")
-    def test_get_existing_result(self, mock_get, backend):
+    def test_ensure_table_forwards_custom_table_name(self, monkeypatch):
+        """Refs #11353: _ensure_table must pass self._table through to
+        ensure_results_table -- previously it did not, so a custom
+        zerodb_results_table config was created under the WRONG name
+        (always CELERY_RESULTS_TABLE) and every read/write against the
+        custom name 404'd."""
+        monkeypatch.setenv("ZERODB_API_KEY", FAKE_KEY)
+        monkeypatch.setenv("ZERODB_PROJECT_ID", FAKE_PROJECT)
+
+        app = _make_celery_app()
+        app.conf.zerodb_results_table = "my_custom_results"
+
+        with patch("zerodb_celery.backend.auto_provision", return_value=(FAKE_KEY, FAKE_PROJECT)):
+            be = ZeroDBBackend(app=app)
+            be._base_url = FAKE_URL
+            assert be._table == "my_custom_results"
+
+            with patch("zerodb_celery.backend.ensure_results_table") as mock_ensure:
+                be._ensure_table()
+                mock_ensure.assert_called_once_with(
+                    FAKE_KEY, FAKE_PROJECT, FAKE_URL, "my_custom_results"
+                )
+
+    @patch("zerodb_celery.backend.requests.post")
+    def test_get_existing_result(self, mock_post, backend):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
-            "task_id": "task-123",
-            "result": '{"status": "SUCCESS", "result": 42}',
+            "data": [{"task_id": "task-123", "result": '{"status": "SUCCESS", "result": 42}'}]
         }
         mock_resp.raise_for_status = MagicMock()
-        mock_get.return_value = mock_resp
+        mock_post.return_value = mock_resp
 
         result = backend.get("task-123")
         assert result is not None
 
-    @patch("zerodb_celery.backend.requests.get")
-    def test_get_result_with_real_row_data_shape(self, mock_get, backend):
+    @patch("zerodb_celery.backend.requests.post")
+    def test_get_result_with_real_row_data_shape(self, mock_post, backend):
         """Refs #11353: the real API nests fields under `row_data` --
-        {"row_id": ..., "row_data": {"task_id": ..., "result": ...}, ...}."""
+        {"row_id": ..., "row_data": {"task_id": ..., "result": ...}, ...}.
+        Also: GET .../rows/{row_id} is NOT addressable by task_id at all
+        -- row_id is server-assigned on insert and is a different value --
+        confirmed live against staging. get() must query by task_id."""
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
-            "row_id": "r1",
-            "row_data": {
-                "task_id": "task-123",
-                "result": '{"status": "SUCCESS", "result": 42}',
-            },
+            "data": [{
+                "row_id": "r1",
+                "row_data": {
+                    "task_id": "task-123",
+                    "result": '{"status": "SUCCESS", "result": 42}',
+                },
+            }]
         }
         mock_resp.raise_for_status = MagicMock()
-        mock_get.return_value = mock_resp
+        mock_post.return_value = mock_resp
 
         result = backend.get("task-123")
         assert result is not None
         decoded = result.decode("utf-8") if isinstance(result, bytes) else result
         assert "SUCCESS" in decoded
 
-    @patch("zerodb_celery.backend.requests.get")
-    def test_get_missing_result(self, mock_get, backend):
+    @patch("zerodb_celery.backend.requests.post")
+    def test_get_missing_result(self, mock_post, backend):
         mock_resp = MagicMock()
-        mock_resp.status_code = 404
-        mock_get.return_value = mock_resp
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"data": []}
+        mock_resp.raise_for_status = MagicMock()
+        mock_post.return_value = mock_resp
 
         result = backend.get("nonexistent")
         assert result is None
 
-    @patch("zerodb_celery.backend.requests.get")
-    def test_get_network_error(self, mock_get, backend):
+    @patch("zerodb_celery.backend.requests.post")
+    def test_get_network_error(self, mock_post, backend):
         import requests as req
-        mock_get.side_effect = req.ConnectionError("offline")
+        mock_post.side_effect = req.ConnectionError("offline")
         result = backend.get("task-123")
         assert result is None
 
@@ -288,36 +337,44 @@ class TestBackend:
         )
         assert "/api/v1/zerodb/" not in url
 
-    @patch("zerodb_celery.backend.requests.get")
-    def test_get_uses_project_scoped_url(self, mock_get, backend):
-        """Refs #11353: GET must hit the project-scoped row route."""
+    @patch("zerodb_celery.backend.requests.post")
+    def test_get_uses_project_scoped_query_url(self, mock_post, backend):
+        """Refs #11353: GET-by-row_id does not work for a task_id lookup
+        (row_id is server-assigned, not the task_id) -- get() must query
+        the project-scoped query route by task_id instead."""
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.json.return_value = {"task_id": "task-123", "result": "x"}
+        mock_resp.json.return_value = {"data": [{"task_id": "task-123", "result": "x"}]}
         mock_resp.raise_for_status = MagicMock()
-        mock_get.return_value = mock_resp
+        mock_post.return_value = mock_resp
 
         backend.get("task-123")
-        url = mock_get.call_args.args[0]
+        url = mock_post.call_args.args[0]
         assert url == (
             f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/tables/"
-            "celery_results/rows/task-123"
+            "celery_results/query"
         )
         assert "/api/v1/zerodb/" not in url
+        body = mock_post.call_args.kwargs["json"]
+        assert body["filter"] == {"task_id": {"$eq": "task-123"}}
 
-    @patch("zerodb_celery.backend.requests.delete")
-    def test_delete_uses_project_scoped_url(self, mock_delete, backend):
-        """Refs #11353: DELETE must hit the project-scoped row route."""
+    @patch("zerodb_celery.backend.requests.request")
+    def test_delete_uses_rows_bulk_url(self, mock_request, backend):
+        """Refs #11353: DELETE-by-row_id does not work for a task_id
+        lookup -- delete() must use the bulk-delete route filtered by
+        task_id instead."""
         mock_resp = MagicMock()
-        mock_delete.return_value = mock_resp
+        mock_request.return_value = mock_resp
 
         backend.delete("task-123")
-        url = mock_delete.call_args.args[0]
-        assert url == (
+        args, kwargs = mock_request.call_args
+        assert args[0] == "DELETE"
+        assert args[1] == (
             f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/tables/"
-            "celery_results/rows/task-123"
+            "celery_results/rows/bulk"
         )
-        assert "/api/v1/zerodb/" not in url
+        assert "/api/v1/zerodb/" not in args[1]
+        assert kwargs["json"]["filter"] == {"task_id": {"$eq": "task-123"}}
 
     @patch("zerodb_celery.backend.requests.post")
     def test_set_result_failure(self, mock_post, backend):
@@ -326,24 +383,24 @@ class TestBackend:
         with pytest.raises(BackendError, match="Failed to store result"):
             backend.set("task-123", b'{"status": "SUCCESS"}')
 
-    @patch("zerodb_celery.backend.requests.get")
-    def test_mget(self, mock_get, backend):
+    @patch("zerodb_celery.backend.requests.post")
+    def test_mget(self, mock_post, backend):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
-        mock_resp.json.return_value = {"result": '"done"'}
+        mock_resp.json.return_value = {"data": [{"result": '"done"'}]}
         mock_resp.raise_for_status = MagicMock()
-        mock_get.return_value = mock_resp
+        mock_post.return_value = mock_resp
 
         results = backend.mget(["t1", "t2"])
         assert len(results) == 2
 
-    @patch("zerodb_celery.backend.requests.delete")
-    def test_delete(self, mock_delete, backend):
+    @patch("zerodb_celery.backend.requests.request")
+    def test_delete(self, mock_request, backend):
         mock_resp = MagicMock()
-        mock_delete.return_value = mock_resp
+        mock_request.return_value = mock_resp
         # Should not raise
         backend.delete("task-123")
-        mock_delete.assert_called_once()
+        mock_request.assert_called_once()
 
     def test_configure(self):
         app = MagicMock()
@@ -641,27 +698,30 @@ class TestChannelMethods:
 
 class TestIntegration:
     @patch("zerodb_celery.backend.requests.post")
-    @patch("zerodb_celery.backend.requests.get")
-    def test_store_and_retrieve_roundtrip(self, mock_get, mock_post, monkeypatch):
-        """Verify store then retrieve returns the same data."""
+    def test_store_and_retrieve_roundtrip(self, mock_post, monkeypatch):
+        """Verify store then retrieve returns the same data.
+
+        Refs #11353: both set() (insert) and get() (query-by-task_id, not
+        GET-by-row_id -- row_id is server-assigned and isn't the task_id)
+        now go through requests.post, so a single mock with a side_effect
+        list differentiates the two calls in order."""
         monkeypatch.setenv("ZERODB_API_KEY", FAKE_KEY)
         monkeypatch.setenv("ZERODB_PROJECT_ID", FAKE_PROJECT)
 
         app = _make_celery_app()
 
-        # Mock post (store)
-        post_resp = MagicMock()
-        post_resp.raise_for_status = MagicMock()
-        post_resp.status_code = 201
-        mock_post.return_value = post_resp
-
-        # Mock get (retrieve)
         payload = '{"status": "SUCCESS", "result": [1,2,3]}'
-        get_resp = MagicMock()
-        get_resp.status_code = 200
-        get_resp.json.return_value = {"task_id": "t-1", "result": payload}
-        get_resp.raise_for_status = MagicMock()
-        mock_get.return_value = get_resp
+
+        insert_resp = MagicMock()
+        insert_resp.raise_for_status = MagicMock()
+        insert_resp.status_code = 201
+
+        query_resp = MagicMock()
+        query_resp.status_code = 200
+        query_resp.json.return_value = {"data": [{"task_id": "t-1", "result": payload}]}
+        query_resp.raise_for_status = MagicMock()
+
+        mock_post.side_effect = [insert_resp, query_resp]
 
         with patch("zerodb_celery.backend.auto_provision", return_value=(FAKE_KEY, FAKE_PROJECT)):
             with patch("zerodb_celery.backend.ensure_results_table"):
