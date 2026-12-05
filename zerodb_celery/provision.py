@@ -112,7 +112,7 @@ def ensure_results_table(api_key: str, project_id: str, base_url: str = ZERODB_A
     """
     try:
         resp = requests.post(
-            f"{base_url}/api/v1/zerodb/tables",
+            f"{base_url}/api/v1/projects/{project_id}/database/tables",
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "X-Project-ID": project_id,

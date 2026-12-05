@@ -159,6 +159,20 @@ class TestProvision:
         assert call_json["name"] == CELERY_RESULTS_TABLE
 
     @patch("zerodb_celery.provision.requests.post")
+    def test_ensure_results_table_uses_project_scoped_url(self, mock_post):
+        """Refs #11353: table creation is project-scoped — the flat
+        /api/v1/zerodb/tables route does not exist (404s)."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 201
+        mock_resp.raise_for_status = MagicMock()
+        mock_post.return_value = mock_resp
+
+        ensure_results_table(FAKE_KEY, FAKE_PROJECT, FAKE_URL)
+        url = mock_post.call_args.args[0]
+        assert url == f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/tables"
+        assert "/api/v1/zerodb/" not in url
+
+    @patch("zerodb_celery.provision.requests.post")
     def test_ensure_results_table_already_exists(self, mock_post):
         mock_resp = MagicMock()
         mock_resp.status_code = 409
@@ -210,6 +224,27 @@ class TestBackend:
         assert result is not None
 
     @patch("zerodb_celery.backend.requests.get")
+    def test_get_result_with_real_row_data_shape(self, mock_get, backend):
+        """Refs #11353: the real API nests fields under `row_data` --
+        {"row_id": ..., "row_data": {"task_id": ..., "result": ...}, ...}."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "row_id": "r1",
+            "row_data": {
+                "task_id": "task-123",
+                "result": '{"status": "SUCCESS", "result": 42}',
+            },
+        }
+        mock_resp.raise_for_status = MagicMock()
+        mock_get.return_value = mock_resp
+
+        result = backend.get("task-123")
+        assert result is not None
+        decoded = result.decode("utf-8") if isinstance(result, bytes) else result
+        assert "SUCCESS" in decoded
+
+    @patch("zerodb_celery.backend.requests.get")
     def test_get_missing_result(self, mock_get, backend):
         mock_resp = MagicMock()
         mock_resp.status_code = 404
@@ -234,8 +269,55 @@ class TestBackend:
         backend.set("task-123", b'{"status": "SUCCESS"}')
         mock_post.assert_called_once()
         call_json = mock_post.call_args.kwargs["json"]
-        assert call_json["id"] == "task-123"
-        assert call_json["data"]["task_id"] == "task-123"
+        # Refs #11353: the real row schema nests fields under `row_data`.
+        assert call_json["row_data"]["task_id"] == "task-123"
+
+    @patch("zerodb_celery.backend.requests.post")
+    def test_set_result_uses_project_scoped_url(self, mock_post, backend):
+        """Refs #11353: the real tables API is project-scoped — the flat
+        /api/v1/zerodb/tables/... route does not exist (404s)."""
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_post.return_value = mock_resp
+
+        backend.set("task-123", b'{"status": "SUCCESS"}')
+        url = mock_post.call_args.args[0]
+        assert url == (
+            f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/tables/"
+            "celery_results/rows"
+        )
+        assert "/api/v1/zerodb/" not in url
+
+    @patch("zerodb_celery.backend.requests.get")
+    def test_get_uses_project_scoped_url(self, mock_get, backend):
+        """Refs #11353: GET must hit the project-scoped row route."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"task_id": "task-123", "result": "x"}
+        mock_resp.raise_for_status = MagicMock()
+        mock_get.return_value = mock_resp
+
+        backend.get("task-123")
+        url = mock_get.call_args.args[0]
+        assert url == (
+            f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/tables/"
+            "celery_results/rows/task-123"
+        )
+        assert "/api/v1/zerodb/" not in url
+
+    @patch("zerodb_celery.backend.requests.delete")
+    def test_delete_uses_project_scoped_url(self, mock_delete, backend):
+        """Refs #11353: DELETE must hit the project-scoped row route."""
+        mock_resp = MagicMock()
+        mock_delete.return_value = mock_resp
+
+        backend.delete("task-123")
+        url = mock_delete.call_args.args[0]
+        assert url == (
+            f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/tables/"
+            "celery_results/rows/task-123"
+        )
+        assert "/api/v1/zerodb/" not in url
 
     @patch("zerodb_celery.backend.requests.post")
     def test_set_result_failure(self, mock_post, backend):
@@ -307,7 +389,8 @@ class TestBroker:
     def test_transport_driver_version(self):
         transport = Transport.__new__(Transport)
         version = transport.driver_version()
-        assert version == "0.1.0"
+        from zerodb_celery import __version__
+        assert version == __version__
 
     def test_transport_driver_type(self):
         assert Transport.driver_type == "zerodb"
@@ -360,6 +443,37 @@ class TestChannelMethods:
         call_json = mock_post.call_args.kwargs["json"]
         assert call_json["topic"] == "celery:default"
         assert "task_data" in call_json["data"]
+
+    @patch("zerodb_celery.broker.requests.post")
+    def test_put_uses_project_scoped_url(self, mock_post, channel):
+        """Refs #11353: events must be published to the project-scoped
+        route — the flat /api/v1/zerodb/events route does not exist."""
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status = MagicMock()
+        mock_post.return_value = mock_resp
+
+        channel._put("default", {"body": "task_data"})
+        url = mock_post.call_args.args[0]
+        assert url == f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/events"
+        assert "/api/v1/zerodb/" not in url
+
+    @patch("zerodb_celery.broker.requests.get")
+    def test_get_uses_project_scoped_url(self, mock_get, channel):
+        """Refs #11353: polling must hit the project-scoped route."""
+        from kombu.transport import virtual
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"events": []}
+        mock_resp.raise_for_status = MagicMock()
+        mock_get.return_value = mock_resp
+
+        try:
+            channel._get("default")
+        except virtual.Empty:
+            pass
+        url = mock_get.call_args.args[0]
+        assert url == f"{FAKE_URL}/api/v1/projects/{FAKE_PROJECT}/database/events"
+        assert "/api/v1/zerodb/" not in url
 
     @patch("zerodb_celery.broker.requests.post")
     def test_put_string_message(self, mock_post, channel):
@@ -435,38 +549,20 @@ class TestChannelMethods:
             channel._get("default")
 
     @patch("zerodb_celery.broker.requests.delete")
-    def test_purge_success(self, mock_delete, channel):
-        mock_resp = MagicMock()
-        mock_resp.ok = True
-        mock_resp.json.return_value = {"deleted": 5}
-        mock_delete.return_value = mock_resp
-
-        count = channel._purge("default")
-        assert count == 5
-
-    @patch("zerodb_celery.broker.requests.delete")
-    def test_purge_failure(self, mock_delete, channel):
-        import requests as req
-        mock_delete.side_effect = req.ConnectionError("offline")
+    def test_purge_makes_no_request(self, mock_delete, channel):
+        """The real events API has no delete-by-topic route (Refs #11353) --
+        _purge must not call requests.delete at all, and must return 0."""
         count = channel._purge("default")
         assert count == 0
+        mock_delete.assert_not_called()
 
     @patch("zerodb_celery.broker.requests.get")
-    def test_size_success(self, mock_get, channel):
-        mock_resp = MagicMock()
-        mock_resp.ok = True
-        mock_resp.json.return_value = {"count": 10}
-        mock_get.return_value = mock_resp
-
-        size = channel._size("default")
-        assert size == 10
-
-    @patch("zerodb_celery.broker.requests.get")
-    def test_size_failure(self, mock_get, channel):
-        import requests as req
-        mock_get.side_effect = req.ConnectionError("offline")
+    def test_size_makes_no_request(self, mock_get, channel):
+        """The real events API has no count-only mode (Refs #11353) --
+        _size must not call requests.get, and must return 0."""
         size = channel._size("default")
         assert size == 0
+        mock_get.assert_not_called()
 
     @patch("zerodb_celery.broker.requests.get")
     def test_get_non_json_data(self, mock_get, channel):
