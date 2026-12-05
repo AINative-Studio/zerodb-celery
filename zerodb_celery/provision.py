@@ -105,10 +105,23 @@ def auto_provision(base_url: str = ZERODB_API) -> tuple:
     return api_key, project_id
 
 
-def ensure_results_table(api_key: str, project_id: str, base_url: str = ZERODB_API):
-    """Create the celery_results table if it does not exist.
+def ensure_results_table(
+    api_key: str,
+    project_id: str,
+    base_url: str = ZERODB_API,
+    table_name: str = CELERY_RESULTS_TABLE,
+):
+    """Create the results table if it does not exist.
 
     This is idempotent — calling it multiple times is safe.
+
+    Args:
+        table_name: Name of the table to create. Defaults to
+            CELERY_RESULTS_TABLE -- previously this parameter did not
+            exist at all, so a custom `zerodb_results_table` config
+            (honored everywhere else in backend.py) was silently ignored
+            here: the real table was never created under the custom name,
+            and every read/write against it 404'd. Refs #11353.
     """
     try:
         resp = requests.post(
@@ -117,9 +130,12 @@ def ensure_results_table(api_key: str, project_id: str, base_url: str = ZERODB_A
                 "Authorization": f"Bearer {api_key}",
                 "X-Project-ID": project_id,
             },
+            # The real ZeroDBTableCreate schema requires `table_name`, not
+            # `name`, and `schema_definition` (aliased `schema`), not
+            # `columns` -- confirmed via a live staging call, Refs #11353.
             json={
-                "name": CELERY_RESULTS_TABLE,
-                "columns": CELERY_RESULTS_COLUMNS,
+                "table_name": table_name,
+                "schema_definition": CELERY_RESULTS_COLUMNS,
             },
             timeout=15,
         )
